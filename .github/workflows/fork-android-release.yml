@@ -199,6 +199,22 @@ jobs:
           path: tools/release/work/android-v8
           key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
 
+      - name: Install repository TypeScript compiler
+        shell: pwsh
+        run: |
+          $tsDir = ".ci-tools/typescript"
+          New-Item -ItemType Directory -Force -Path $tsDir | Out-Null
+          $manifest = Join-Path $tsDir "package.json"
+          if (-not (Test-Path $manifest)) {
+            [System.IO.File]::WriteAllText($manifest, '{"name":"operit-ci-typescript","private":true,"version":"0.0.0"}')
+          }
+          npm install --prefix $tsDir typescript@5.9.3 --no-audit --no-fund --loglevel=error
+          if ($LASTEXITCODE -ne 0) { throw "npm install typescript failed" }
+          $tsc = Join-Path $tsDir "node_modules/.bin/tsc.cmd"
+          if (-not (Test-Path $tsc)) { throw "tsc.cmd not found at $tsc" }
+          & $tsc --version
+          try { corepack enable | Out-Null } catch { Write-Host "::warning::corepack enable skipped" }
+
       - name: Build and package Android app
         shell: pwsh
         run: |
