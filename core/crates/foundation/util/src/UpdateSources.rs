@@ -45,15 +45,25 @@ const MIRRORS: &[&str] = &[
     "https://ghproxy.monkeyray.net/",
     "https://gh.xx9527.cn/",
 ];
+/// Optional mirror prefix injected at build time for controlled deployments; empty keeps upstream order.
+const EXTRA_MIRROR_PREFIX: &str = match option_env!("OPERIT_UPDATE_MIRROR") {
+    Some(value) => value,
+    None => "",
+};
 const SAMPLE_BYTES: usize = 64 * 1024;
 const PROBE_TIMEOUT_MS: u64 = 3_000;
 const SAMPLE_COMPLETE: &str = "UPDATE_SOURCE_SAMPLE_COMPLETE";
 
 /// Derives candidates for a caller-validated public GitHub release asset URL.
 fn sources(url: &str) -> Vec<String> {
-    std::iter::once(url.to_string())
-        .chain(MIRRORS.iter().map(|prefix| format!("{prefix}{url}")))
-        .collect()
+    let mut candidates = Vec::with_capacity(MIRRORS.len() + 2);
+    let extra = EXTRA_MIRROR_PREFIX.trim();
+    if !extra.is_empty() && !MIRRORS.contains(&extra) {
+        candidates.push(format!("{extra}{url}"));
+    }
+    candidates.push(url.to_string());
+    candidates.extend(MIRRORS.iter().map(|prefix| format!("{prefix}{url}")));
+    candidates
 }
 
 /// Checks sample bytes so HTML gateways never win a speed test.

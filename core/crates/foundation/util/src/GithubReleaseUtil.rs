@@ -10,9 +10,19 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 
-const GITHUB_RELEASE_OWNER: &str = "AAswordman";
-const GITHUB_RELEASE_REPO: &str = "Operit2";
-const GITHUB_PATCH_REPO: &str = "Operit2-nightly";
+// Fork builds override the release source at compile time; leaving them unset keeps upstream defaults.
+const GITHUB_RELEASE_OWNER: &str = match option_env!("OPERIT_UPDATE_OWNER") {
+    Some(value) => value,
+    None => "AAswordman",
+};
+const GITHUB_RELEASE_REPO: &str = match option_env!("OPERIT_UPDATE_REPO") {
+    Some(value) => value,
+    None => "Operit2",
+};
+const GITHUB_PATCH_REPO: &str = match option_env!("OPERIT_UPDATE_PATCH_REPO") {
+    Some(value) => value,
+    None => "Operit2-nightly",
+};
 const GITHUB_RELEASE_PAGE_SIZE: usize = 30;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 
@@ -1333,12 +1343,18 @@ mod tests {
     fn shared_update_source_validation_rejects_foreign_or_traversing_assets() {
         let name = "operit2-app-linux-x86_64-2.0.0.tar.gz";
         assert!(super::validateUpdatePackageSource(
-            &format!("https://github.com/AAswordman/Operit2/releases/download/v2.0.0/{name}"),
+            &format!(
+                "https://github.com/{}/{}/releases/download/v2.0.0/{name}",
+                super::GITHUB_RELEASE_OWNER, super::GITHUB_RELEASE_REPO
+            ),
             name
         )
         .is_ok());
         assert!(super::validateUpdatePackageSource(
-            &format!("https://github.com/AAswordman/Operit2-nightly/releases/download/v2.0.0/{name}.update.json"),
+            &format!(
+                "https://github.com/{}/{}/releases/download/v2.0.0/{name}.update.json",
+                super::GITHUB_RELEASE_OWNER, super::GITHUB_PATCH_REPO
+            ),
             &format!("{name}.update.json")
         ).is_ok());
         assert!(super::validateUpdatePackageSource(
@@ -1348,12 +1364,18 @@ mod tests {
         .is_err());
         assert!(super::validateUpdatePackageSource("https://evil.example/install", name).is_err());
         assert!(super::validateUpdatePackageSource(
-            "https://github.com/AAswordman/Operit2/releases/download/v2/a",
+            &format!(
+                "https://github.com/{}/{}/releases/download/v2/a",
+                super::GITHUB_RELEASE_OWNER, super::GITHUB_RELEASE_REPO
+            ),
             "../a"
         )
         .is_err());
         assert!(super::validateUpdatePackageSource(
-            "https://github.com/AAswordman/Operit2/releases/download/v2/wrong",
+            &format!(
+                "https://github.com/{}/{}/releases/download/v2/wrong",
+                super::GITHUB_RELEASE_OWNER, super::GITHUB_RELEASE_REPO
+            ),
             name
         )
         .is_err());

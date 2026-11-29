@@ -1,0 +1,258 @@
+name: Fork Android Release
+
+# 用途：在自有 fork 上一条龙产出可安装 APK，并把更新源固定指向本仓库，
+# 下载链路复用 Core 内置的国内镜像测速（含 ghfast.top / ghproxy 等 30+ 前缀）。
+# 触发后依次执行：终端运行时构建 -> Flutter 打包 -> 创建 GitHub Release。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without leading v (semver, e.g. 2.0.0-fork.1)
+        type: string
+        required: true
+      draft:
+        description: Keep the release as draft
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-android-release
+  cancel-in-progress: false
+
+jobs:
+  build-android-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Android runtime build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison build-essential bzip2 ca-certificates curl diffutils flex \
+            gawk gzip patch pkg-config tar unzip xz-utils
+
+      - name: Fetch Android runtime sources
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/android-runtime/fetch_sources.ps1
+
+      - name: Fetch Android NDK
+        run: bash tools/android-runtime/fetch_ndk_wsl.sh
+
+      - name: Build Android terminal runtime
+        run: |
+          export ANDROID_NDK_HOME="$HOME/.cache/operit-android-runtime/android-ndk-r29-beta4"
+          bash tools/android-runtime/build_android_tools_wsl.sh
+          bash tools/android-runtime/build_alpine_rootfs_wsl.sh
+
+      - name: Upload Android terminal runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-android-runtime-${{ github.sha }}
+          path: |
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/libbash.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_busybox.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_loader.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_proot.so
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  build-android:
+    needs: build-android-runtime
+    runs-on: windows-2025
+    timeout-minutes: 240
+    env:
+      RUSTFLAGS: -Awarnings
+      RUST_TOOLCHAIN_VERSION: 1.95.0
+      FVM_VERSION: 4.3.0
+      # 编译期写入更新源：App 只认本仓库的 release，不再回落到上游。
+      OPERIT_UPDATE_OWNER: ${{ github.repository_owner }}
+      OPERIT_UPDATE_REPO: ${{ github.event.repository.name }}
+      OPERIT_UPDATE_PATCH_REPO: ${{ github.event.repository.name }}
+      # 置空则以内置 30+ 国内镜像为准；填值会在测速列表最前面优先探测。
+      OPERIT_UPDATE_MIRROR: https://ghfast.top/
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Android terminal runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: fork-android-runtime-${{ github.sha }}
+          path: apps/flutter/app/android/app/src/main
+
+      - name: Install bootstrap Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install FVM
+        shell: pwsh
+        run: |
+          dart pub global activate fvm $env:FVM_VERSION
+          "$env:APPDATA\Pub\Cache\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install project Flutter SDK
+        working-directory: apps/flutter/app
+        shell: pwsh
+        run: fvm install --skip-pub-get
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: aarch64-linux-android
+
+      - name: Prepare Android bindgen libclang
+        shell: pwsh
+        run: |
+          $version = "21.1.8"
+          $packageName = "libclang.runtime.win-x64.$version"
+          $toolsDir = "target/operit-build-tools"
+          $packageDir = Join-Path $toolsDir $packageName
+          $archive = Join-Path $toolsDir "$packageName.nupkg"
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/libclang.runtime.win-x64/$version" -OutFile $archive
+          Expand-Archive -Path $archive -DestinationPath $packageDir -Force
+          $libclang = Join-Path $packageDir "runtimes/win-x64/native/libclang.dll"
+          if (-not (Test-Path -LiteralPath $libclang)) {
+            throw "Android bindgen libclang was not prepared at $libclang"
+          }
+
+      - name: Prepare Android signing material
+        shell: pwsh
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          $secretsDir = "tools/release/secrets"
+          New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
+          $keystore = Join-Path $secretsDir "operit2-release.keystore"
+
+          if ([string]::IsNullOrWhiteSpace($env:ANDROID_RELEASE_KEYSTORE_BASE64)) {
+            # fork 场景下允许无预置密钥：现场生成一次性自签证书，保证能出可安装包。
+            Write-Host "::warning::No release keystore secret found; generating a per-run self-signed keystore."
+            $storePassword = [guid]::NewGuid().ToString("N").Substring(0, 24)
+            $alias = "operit2-fork"
+            & keytool -genkeypair -keystore $keystore -storepass $storePassword -keypass $storePassword `
+              -alias $alias -keyalg RSA -keysize 2048 -validity 10000 `
+              -dname "CN=Operit2 Fork, O=Operit2, C=CN"
+            if ($LASTEXITCODE -ne 0) { throw "keytool failed to generate the fork keystore" }
+          } else {
+            $storePassword = $env:ANDROID_RELEASE_STORE_PASSWORD
+            $alias = $env:ANDROID_RELEASE_KEY_ALIAS
+            $keyPassword = $env:ANDROID_RELEASE_KEY_PASSWORD
+            [System.IO.File]::WriteAllBytes($keystore, [System.Convert]::FromBase64String($env:ANDROID_RELEASE_KEYSTORE_BASE64))
+          }
+
+          if ([string]::IsNullOrWhiteSpace($alias)) { $alias = "operit2-fork" }
+          if ([string]::IsNullOrWhiteSpace($storePassword) -or [string]::IsNullOrWhiteSpace($alias)) {
+            throw "Release keystore alias or password is missing"
+          }
+          if ([string]::IsNullOrWhiteSpace($keyPassword)) { $keyPassword = $storePassword }
+
+          $properties = @(
+            "RELEASE_STORE_FILE=operit2-release.keystore",
+            "RELEASE_STORE_PASSWORD=$storePassword",
+            "RELEASE_KEY_ALIAS=$alias",
+            "RELEASE_KEY_PASSWORD=$keyPassword"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText(
+            (Join-Path $secretsDir "android-signing.properties"),
+            $properties + "`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+          $fingerprint = & keytool -list -v -keystore $keystore -storepass $storePassword -alias $alias |
+            Select-String -Pattern "SHA256:" | Select-Object -First 1
+          Write-Host "Signing certificate: $fingerprint"
+
+      - name: Cache source-built Android V8
+        uses: actions/cache@v4
+        with:
+          path: tools/release/work/android-v8
+          key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+
+      - name: Build and package Android app
+        shell: pwsh
+        run: |
+          $version = "${{ inputs.version }}"
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.\-]+)?$') {
+            throw "version must look like 2.0.0 or 2.0.0-fork.1"
+          }
+          $buildNumber = "${{ github.run_number }}"
+          python tools/build_scripts/build_flutter_android.py --build-name $version --build-number $buildNumber --enforce-lockfile
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-android-apk-${{ github.sha }}
+          path: tools/release/dist/operit2-app-android-arm64-v8a-*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build-android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: fork-android-apk-${{ github.sha }}
+          path: dist
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          notes=$(cat <<'EOF'
+          Fork build of Operit2 with the update source pinned to this repository.
+
+          - Update checks query this repo's releases only.
+          - Downloads reuse the built-in domestic mirror probe list (ghfast.top and 30+ prefixes).
+          - Android package is self-signed; verify the certificate before sideloading.
+          EOF
+          )
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.apk --clobber
+          else
+            draft_flag=""
+            if [ "$DRAFT" = "true" ]; then draft_flag="--draft"; fi
+            gh release create "$tag" dist/*.apk \
+              --title "Operit2 fork $VERSION" \
+              --notes "$notes" \
+              $draft_flag
+          fi
