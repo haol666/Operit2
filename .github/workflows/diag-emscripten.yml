@@ -6,7 +6,7 @@ permissions:
 jobs:
   diag:
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Install emsdk
@@ -15,36 +15,42 @@ jobs:
           $emsdk = ".ci-tools/emsdk"
           git clone --depth 1 https://github.com/emscripten-core/emsdk.git $emsdk
           Push-Location $emsdk
-          python emsdk.py install latest
-          Write-Host "install exit=$LASTEXITCODE"
-          python emsdk.py activate latest
-          Write-Host "activate exit=$LASTEXITCODE"
-          Get-ChildItem -Force | Select-Object Name | Out-String | Write-Host
-          Get-ChildItem upstream/emscripten | Where-Object { $_.Name -like "em*" } | Select-Object Name | Out-String | Write-Host
-          Get-ChildItem node -ErrorAction SilentlyContinue | Select-Object Name | Out-String | Write-Host
+          python emsdk.py install latest | Out-Null
+          python emsdk.py activate latest | Out-Null
           Pop-Location
-      - name: Probe direct em++ via path
+          Get-ChildItem ".ci-tools/emsdk/upstream/emscripten" | Where-Object Name -like "em*" | Select-Object -ExpandProperty Name
+          Write-Host "EM_CONFIG exists: $(Test-Path '.ci-tools/emsdk/.emscripten')"
+      - name: Step A version
         shell: pwsh
         run: |
-          $em = ".ci-tools/emsdk/upstream/emscripten"
-          $node = Get-ChildItem ".ci-tools/emsdk/node" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
           $env:EMSDK = (Resolve-Path ".ci-tools/emsdk").Path
           $env:EM_CONFIG = Join-Path $env:EMSDK ".emscripten"
-          if ($node) { $env:PATH = "$em;$($node.FullName);$env:PATH" } else { $env:PATH = "$em;$env:PATH" }
-          Write-Host "EMSDK=$env:EMSDK"
-          Write-Host "EM_CONFIG=$env:EM_CONFIG exists=$(Test-Path $env:EM_CONFIG)"
-          & "$em/em++.bat" --version 2>&1 | Write-Host
-          Set-Content hello.cpp "int main(){return 0;}"
-          & "$em/em++.bat" hello.cpp -o hello.wasm 2>&1 | Write-Host
-          Write-Host "direct_bat_exit=$LASTEXITCODE wasm=$(Test-Path hello.wasm)"
-      - name: Probe em++.py invocation like build.py
-        shell: pwsh
-        run: |
           $py = ".ci-tools/emsdk/upstream/emscripten/em++.py"
-          python $py --version 2>&1 | Write-Host
-          Write-Host "py_version_exit=$LASTEXITCODE"
+          python $py --version
+          Write-Host "A_exit=$LASTEXITCODE"
+      - name: Step B plain compile
+        shell: pwsh
+        run: |
           $env:EMSDK = (Resolve-Path ".ci-tools/emsdk").Path
           $env:EM_CONFIG = Join-Path $env:EMSDK ".emscripten"
-          Set-Content h2.cpp "#include <cstdint>`nint main(){return 0;}"
-          python $py h2.cpp -o h2.wasm 2>&1 | Write-Host
-          Write-Host "py_build_exit=$LASTEXITCODE wasm=$(Test-Path h2.wasm)"
+          $py = ".ci-tools/emsdk/upstream/emscripten/em++.py"
+          Set-Content hello.cpp "int main(){return 0;}"
+          python $py hello.cpp -o hello.wasm
+          Write-Host "B_exit=$LASTEXITCODE wasm=$(Test-Path hello.wasm)"
+      - name: Step C flag replication
+        shell: pwsh
+        run: |
+          $env:EMSDK = (Resolve-Path ".ci-tools/emsdk").Path
+          $env:EM_CONFIG = Join-Path $env:EMSDK ".emscripten"
+          $py = ".ci-tools/emsdk/upstream/emscripten/em++.py"
+          python $py hello.cpp -O3 --no-entry -sSTANDALONE_WASM=1 -sALLOW_MEMORY_GROWTH=1 -sFILESYSTEM=0 -o c1.wasm
+          Write-Host "C1_exit=$LASTEXITCODE wasm=$(Test-Path c1.wasm)"
+          python $py hello.cpp -O3 -flto -msimd128 --no-entry -sSTANDALONE_WASM=1 -o c2.wasm
+          Write-Host "C2_exit=$LASTEXITCODE wasm=$(Test-Path c2.wasm)"
+      - name: Step D real usearch build
+        shell: pwsh
+        run: |
+          $env:EMSDK = (Resolve-Path ".ci-tools/emsdk").Path
+          $env:EM_CONFIG = Join-Path $env:EMSDK ".emscripten"
+          python plugins/packages/buildin/character_cards/vendor/usearch/build.py
+          Write-Host "D_exit=$LASTEXITCODE"
