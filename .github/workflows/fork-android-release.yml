@@ -215,6 +215,25 @@ jobs:
           & $tsc --version
           try { corepack enable | Out-Null } catch { Write-Host "::warning::corepack enable skipped" }
 
+      - name: Install repository Emscripten toolchain
+        shell: pwsh
+        run: |
+          $emsdk = ".ci-tools/emsdk"
+          if (-not (Test-Path (Join-Path $emsdk "emsdk.py"))) {
+            git clone --depth 1 https://github.com/emscripten-core/emsdk.git $emsdk
+            if ($LASTEXITCODE -ne 0) { throw "emsdk clone failed" }
+          }
+          Push-Location $emsdk
+          try {
+            python emsdk.py install latest
+            if ($LASTEXITCODE -ne 0) { throw "emsdk install failed" }
+            python emsdk.py activate latest
+            if ($LASTEXITCODE -ne 0) { throw "emsdk activate failed" }
+          } finally { Pop-Location }
+          $emxx = ".ci-tools/emsdk/upstream/emscripten/em++.py"
+          if (-not (Test-Path $emxx)) { throw "em++.py missing at $emxx" }
+          Write-Host "Emscripten ready at $emxx"
+
       - name: Build and package Android app
         shell: pwsh
         run: |
