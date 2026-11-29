@@ -1,56 +1,38 @@
 name: diag-emscripten
 on:
   workflow_dispatch:
+    inputs:
+      emsdk_version:
+        description: emsdk version to install
+        type: string
+        required: true
+        default: "3.1.61"
 permissions:
   contents: read
 jobs:
   diag:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install emsdk
+      - name: Install pinned emsdk
         shell: pwsh
         run: |
           $emsdk = ".ci-tools/emsdk"
           git clone --depth 1 https://github.com/emscripten-core/emsdk.git $emsdk
           Push-Location $emsdk
-          python emsdk.py install latest | Out-Null
-          python emsdk.py activate latest | Out-Null
+          python emsdk.py install ${{ inputs.emsdk_version }}
+          python emsdk.py activate ${{ inputs.emsdk_version }}
           Pop-Location
-          Get-ChildItem ".ci-tools/emsdk/upstream/emscripten" | Where-Object Name -like "em*" | Select-Object -ExpandProperty Name
-          Write-Host "EM_CONFIG exists: $(Test-Path '.ci-tools/emsdk/.emscripten')"
-      - name: Step A version
-        shell: pwsh
-        run: |
+          Write-Host "em++.py exists: $(Test-Path '.ci-tools/emsdk/upstream/emscripten/em++.py')"
           $env:EMSDK = (Resolve-Path ".ci-tools/emsdk").Path
           $env:EM_CONFIG = Join-Path $env:EMSDK ".emscripten"
-          $py = ".ci-tools/emsdk/upstream/emscripten/em++.py"
-          python $py --version
-          Write-Host "A_exit=$LASTEXITCODE"
-      - name: Step B plain compile
-        shell: pwsh
-        run: |
-          $env:EMSDK = (Resolve-Path ".ci-tools/emsdk").Path
-          $env:EM_CONFIG = Join-Path $env:EMSDK ".emscripten"
-          $py = ".ci-tools/emsdk/upstream/emscripten/em++.py"
-          Set-Content hello.cpp "int main(){return 0;}"
-          python $py hello.cpp -o hello.wasm
-          Write-Host "B_exit=$LASTEXITCODE wasm=$(Test-Path hello.wasm)"
-      - name: Step C flag replication
-        shell: pwsh
-        run: |
-          $env:EMSDK = (Resolve-Path ".ci-tools/emsdk").Path
-          $env:EM_CONFIG = Join-Path $env:EMSDK ".emscripten"
-          $py = ".ci-tools/emsdk/upstream/emscripten/em++.py"
-          python $py hello.cpp -O3 --no-entry -sSTANDALONE_WASM=1 -sALLOW_MEMORY_GROWTH=1 -sFILESYSTEM=0 -o c1.wasm
-          Write-Host "C1_exit=$LASTEXITCODE wasm=$(Test-Path c1.wasm)"
-          python $py hello.cpp -O3 -flto -msimd128 --no-entry -sSTANDALONE_WASM=1 -o c2.wasm
-          Write-Host "C2_exit=$LASTEXITCODE wasm=$(Test-Path c2.wasm)"
-      - name: Step D real usearch build
+          python ".ci-tools/emsdk/upstream/emscripten/em++.py" --version
+      - name: Build usearch with pinned toolchain
         shell: pwsh
         run: |
           $env:EMSDK = (Resolve-Path ".ci-tools/emsdk").Path
           $env:EM_CONFIG = Join-Path $env:EMSDK ".emscripten"
           python plugins/packages/buildin/character_cards/vendor/usearch/build.py
-          Write-Host "D_exit=$LASTEXITCODE"
+          Write-Host "usearch_exit=$LASTEXITCODE"
+          Get-Item plugins/packages/buildin/character_cards/resources/usearch.wasm | Select-Object Length
