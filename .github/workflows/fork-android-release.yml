@@ -216,6 +216,8 @@ jobs:
           try { corepack enable | Out-Null } catch { Write-Host "::warning::corepack enable skipped" }
 
       - name: Install repository Emscripten toolchain
+        # 钉住 3.1.61：仓库钉住的 USearch 提交使用 std::is_pod，emsdk 4.x 的 libc++ 已移除该类型。
+
         shell: pwsh
         run: |
           $emsdk = ".ci-tools/emsdk"
@@ -225,9 +227,9 @@ jobs:
           }
           Push-Location $emsdk
           try {
-            python emsdk.py install latest
+            python emsdk.py install 3.1.61
             if ($LASTEXITCODE -ne 0) { throw "emsdk install failed" }
-            python emsdk.py activate latest
+            python emsdk.py activate 3.1.61
             if ($LASTEXITCODE -ne 0) { throw "emsdk activate failed" }
           } finally { Pop-Location }
           $emxx = ".ci-tools/emsdk/upstream/emscripten/em++.py"
