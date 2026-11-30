@@ -123,8 +123,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y llvm-21-dev lld-21 libclang-21-dev libclang-rt-21-dev
           echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
-          ls /usr/lib/llvm-21/lib/libclang.so* | head -3
-          ls /usr/lib/llvm-21/bin/ld.lld
+          # Debian 的 libclang 只有不带版本号的 libclang.so，而 prepare_android_v8.py
+          # 用正则 libclang\.so\.(\d+) 判定版本，需要一个带版本号的文件名。
+          if [ ! -e /usr/lib/llvm-21/lib/libclang.so.21 ]; then
+            sudo ln -s "$(readlink -f /usr/lib/llvm-21/lib/libclang.so)" /usr/lib/llvm-21/lib/libclang.so.21
+          fi
+          ls -l /usr/lib/llvm-21/lib/libclang.so*
+          test -x /usr/lib/llvm-21/bin/ld.lld
 
       - name: Install FVM
         run: |
