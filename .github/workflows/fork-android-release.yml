@@ -236,6 +236,14 @@ jobs:
           if (-not (Test-Path $emxx)) { throw "em++.py missing at $emxx" }
           Write-Host "Emscripten ready at $emxx"
 
+      - name: Force UTF-8 for Python tooling
+        shell: pwsh
+        run: |
+          [System.Environment]::SetEnvironmentVariable("PYTHONUTF8", "1", "Process")
+          [System.Environment]::SetEnvironmentVariable("PYTHONIOENCODING", "utf-8", "Process")
+          "PYTHONUTF8=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PYTHONIOENCODING=utf-8" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build and package Android app
         shell: pwsh
         run: |
