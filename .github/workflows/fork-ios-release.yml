@@ -176,6 +176,16 @@ jobs:
           version: 3.1.61
           actions-cache-folder: emsdk-cache
 
+      - name: Expose Emscripten binaries
+        # setup-emsdk 不暴露 upstream/bin，music_studio 的 build-wasm.mjs 需要 wasm-ld。
+        run: |
+          emcc_path="$(command -v emcc)"
+          emsdk_root="$(dirname "$(dirname "$(dirname "$emcc_path")")")"
+          echo "emsdk root: $emsdk_root"
+          test -x "$emsdk_root/upstream/bin/wasm-ld" || { echo "wasm-ld missing"; exit 1; }
+          echo "$emsdk_root/upstream/bin" >> "$GITHUB_PATH"
+          ln -sf "$emsdk_root/upstream/bin/wasm-ld" /usr/local/bin/wasm-ld 2>/dev/null || sudo ln -sf "$emsdk_root/upstream/bin/wasm-ld" /usr/local/bin/wasm-ld || true
+
       - name: Install plugin build tools
         run: |
           npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
