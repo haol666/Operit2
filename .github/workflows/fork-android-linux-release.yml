@@ -1,0 +1,248 @@
+name: Fork Android Release (Linux)
+
+# 用途：在 Linux 宿主编译 Android APK 并发布。
+# 为什么必须是 Linux：rusty_v8 从源码构建 Android 目标时，Chromium 的
+# //build/config/BUILDCONFIG.gn 断言 `host_os == "linux"`，Windows/macOS 宿主直接失败。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without leading v (semver, e.g. 2.0.0-fork.1)
+        type: string
+        required: true
+      draft:
+        description: Keep the release as draft
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-android-linux-release
+  cancel-in-progress: false
+
+jobs:
+  build-android-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Android runtime build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison build-essential bzip2 ca-certificates curl diffutils flex \
+            gawk gzip patch pkg-config tar unzip xz-utils
+
+      - name: Fetch Android runtime sources
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/android-runtime/fetch_sources.ps1
+
+      - name: Fetch Android NDK
+        run: bash tools/android-runtime/fetch_ndk_wsl.sh
+
+      - name: Build Android terminal runtime
+        run: |
+          export ANDROID_NDK_HOME="$HOME/.cache/operit-android-runtime/android-ndk-r29-beta4"
+          bash tools/android-runtime/build_android_tools_wsl.sh
+          bash tools/android-runtime/build_alpine_rootfs_wsl.sh
+
+      - name: Upload Android terminal runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-android-runtime-linux-${{ github.sha }}
+          path: |
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/libbash.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_busybox.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_loader.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_proot.so
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  build-android:
+    needs: build-android-runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUSTFLAGS: -Awarnings
+      RUST_TOOLCHAIN_VERSION: 1.95.0
+      FVM_VERSION: 4.3.0
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+      OPERIT_UPDATE_OWNER: ${{ github.repository_owner }}
+      OPERIT_UPDATE_REPO: ${{ github.event.repository.name }}
+      OPERIT_UPDATE_PATCH_REPO: ${{ github.event.repository.name }}
+      OPERIT_UPDATE_MIRROR: https://ghfast.top/
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Android terminal runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: fork-android-runtime-linux-${{ github.sha }}
+          path: apps/flutter/app/android/app/src/main
+
+      - name: Install bootstrap Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install LLVM 21 for V8 bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm21.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-21-dev lld-21 libclang-21-dev libclang-rt-21-dev
+          echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
+          ls /usr/lib/llvm-21/lib/libclang.so* | head -3
+          ls /usr/lib/llvm-21/bin/ld.lld
+
+      - name: Install FVM
+        run: |
+          dart pub global activate fvm "$FVM_VERSION"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+
+      - name: Install project Flutter SDK
+        working-directory: apps/flutter/app
+        run: fvm install --skip-pub-get
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: aarch64-linux-android
+
+      - name: Prepare Android signing material
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          mkdir -p tools/release/secrets
+          keystore=tools/release/secrets/operit2-release.keystore
+          if [ -z "${ANDROID_RELEASE_KEYSTORE_BASE64:-}" ]; then
+            echo "::warning::No release keystore secret found; generating a per-run self-signed keystore."
+            store_password="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
+            alias=operit2-fork
+            key_password="$store_password"
+            keytool -genkeypair -keystore "$keystore" -storepass "$store_password" -keypass "$key_password" \
+              -alias "$alias" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Operit2 Fork, O=Operit2, C=CN"
+          else
+            echo "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 -d > "$keystore"
+            store_password="$ANDROID_RELEASE_STORE_PASSWORD"
+            alias="${ANDROID_RELEASE_KEY_ALIAS:-operit2-fork}"
+            key_password="${ANDROID_RELEASE_KEY_PASSWORD:-$store_password}"
+          fi
+          cat > tools/release/secrets/android-signing.properties <<EOF
+          RELEASE_STORE_FILE=operit2-release.keystore
+          RELEASE_STORE_PASSWORD=$store_password
+          RELEASE_KEY_ALIAS=$alias
+          RELEASE_KEY_PASSWORD=$key_password
+          EOF
+          sed -i 's/^          //' tools/release/secrets/android-signing.properties
+          keytool -list -v -keystore "$keystore" -storepass "$store_password" -alias "$alias" | grep -m1 "SHA256:" || true
+
+      - name: Install Emscripten
+        # 钉住 3.1.61：仓库钉住的 USearch 提交使用 std::is_pod，emsdk 4.x 的 libc++ 已移除该类型。
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 3.1.61
+          actions-cache-folder: emsdk-cache
+
+      - name: Install plugin build tools
+        run: |
+          npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+          corepack enable
+
+      - name: Cache source-built Android V8
+        uses: actions/cache@v4
+        with:
+          path: tools/release/work/android-v8
+          key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+
+      - name: Build and package Android app
+        run: |
+          VERSION="${{ inputs.version }}"
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.\-]+)?$'; then
+            echo "version must look like 2.0.0 or 2.0.0-fork.1" >&2
+            exit 1
+          fi
+          python3 tools/build_scripts/build_flutter_android.py \
+            --build-name "$VERSION" \
+            --build-number "${{ github.run_number }}" \
+            --enforce-lockfile
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-android-apk-linux-${{ github.sha }}
+          path: tools/release/dist/operit2-app-android-arm64-v8a-*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build-android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: fork-android-apk-linux-${{ github.sha }}
+          path: dist
+
+      - name: Attach APK to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          notes="Android arm64-v8a build of Operit2 fork, compiled on a Linux host.
+
+          - Update source pinned to this repository; downloads reuse the built-in domestic mirror list.
+          - Signed with a per-run self-signed certificate unless ANDROID_RELEASE_* secrets are configured."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.apk --clobber
+          else
+            draft_flag=""
+            if [ "$DRAFT" = "true" ]; then draft_flag="--draft"; fi
+            gh release create "$tag" dist/*.apk \
+              --title "Operit2 fork $VERSION" \
+              --notes "$notes" \
+              $draft_flag
+          fi
